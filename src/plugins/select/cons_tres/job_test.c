@@ -43,6 +43,7 @@
 #include "gres_sock_list.h"
 
 #include "src/common/slurm_time.h"
+#include "src/common/xstring.h"
 
 #include "src/slurmctld/acct_policy.h"
 #include "src/slurmctld/licenses.h"
@@ -3092,6 +3093,420 @@ test_future:
 	return rc;
 }
 
+typedef struct {
+	int node_inx;
+	uint64_t gpu_load;
+	uint32_t weight;
+} weight_spread_cand_t;
+
+static int _cmp_weight_spread_cand(const void *x, const void *y)
+{
+	const weight_spread_cand_t *c1 = (const weight_spread_cand_t *) x;
+	const weight_spread_cand_t *c2 = (const weight_spread_cand_t *) y;
+
+	if (c1->gpu_load < c2->gpu_load)
+		return -1;
+	if (c1->gpu_load > c2->gpu_load)
+		return 1;
+	if (c1->weight < c2->weight)
+		return -1;
+	if (c1->weight > c2->weight)
+		return 1;
+	return 0;
+}
+
+static bool _is_gpu_gres(const gres_state_t *gs, uint32_t gpu_plugin_id)
+{
+	return (gs->plugin_id == gpu_plugin_id) ||
+	       (gs->gres_name && !xstrcasecmp(gs->gres_name, "gpu"));
+}
+
+static bool _is_shard_gres(const gres_state_t *gs)
+{
+	return gres_id_shared(gs->config_flags) ||
+	       (gs->gres_name && !xstrcasecmp(gs->gres_name, "shard"));
+}
+
+static void _extract_job_gpu_req(job_record_t *job_ptr, uint32_t min_nodes,
+				 uint64_t *req_gpus_out,
+				 uint64_t *req_shards_out)
+{
+	list_itr_t *iter;
+	gres_state_t *gs;
+	uint32_t gpu_plugin_id;
+	uint32_t eff_nodes = MAX(min_nodes, 1);
+
+	*req_gpus_out = 0;
+	*req_shards_out = 0;
+
+	if (!job_ptr->gres_list_req || !list_count(job_ptr->gres_list_req))
+		return;
+
+	gpu_plugin_id = gres_get_gpu_plugin_id();
+	iter = list_iterator_create(job_ptr->gres_list_req);
+	while ((gs = list_next(iter))) {
+		gres_job_state_t *gjs = gs->gres_data;
+		uint64_t cnt = 0;
+
+		if (!gjs)
+			continue;
+
+		cnt = gjs->gres_per_node;
+		if (!cnt && gjs->gres_per_job)
+			cnt = ROUNDUP(gjs->gres_per_job, eff_nodes);
+		if (!cnt && gjs->gres_per_task) {
+			uint32_t tpn = MAX(job_ptr->details->ntasks_per_node, 1);
+			cnt = gjs->gres_per_task * tpn;
+		}
+		if (!cnt && gjs->gres_per_socket)
+			cnt = gjs->gres_per_socket;
+		if (!cnt)
+			cnt = 1;
+
+		if (_is_gpu_gres(gs, gpu_plugin_id))
+			*req_gpus_out += cnt;
+		else if (_is_shard_gres(gs))
+			*req_shards_out += cnt;
+	}
+	list_iterator_destroy(iter);
+}
+
+static void _filter_nodes_by_weight_and_gpu_spread(
+	job_record_t *job_ptr, bitstr_t *node_bitmap,
+	uint32_t min_nodes, uint32_t req_nodes,
+	uint16_t cr_type, uint16_t job_node_req,
+	list_t *preemptee_candidates)
+{
+	bool use_preempt_by_weight = false;
+	bool use_spread_gpu = false;
+	uint64_t req_gpus = 0, req_shards = 0;
+	bool is_gpu_job = false;
+	uint32_t gpu_plugin_id;
+	uint32_t req_cpus_per_node = 1;
+	uint64_t req_mem_per_node = 0;
+	bool need_all_mem = false;
+	bool need_exclusive = false;
+	weight_spread_cand_t *cands;
+	int eligible_cnt = 0;
+	uint32_t target_nodes;
+	uint64_t cutoff_load;
+	uint32_t cutoff_weight;
+	bitstr_t *keep_bitmap;
+
+	if (!slurm_conf.sched_params)
+		return;
+
+	if (xstrcasestr(slurm_conf.sched_params, "preempt_by_weight"))
+		use_preempt_by_weight = true;
+	if (xstrcasestr(slurm_conf.sched_params, "spread_gpu"))
+		use_spread_gpu = true;
+
+	if (!use_preempt_by_weight && !use_spread_gpu)
+		return;
+
+	_extract_job_gpu_req(job_ptr, min_nodes, &req_gpus, &req_shards);
+	is_gpu_job = (req_gpus > 0) || (req_shards > 0);
+
+	if (!use_preempt_by_weight && !is_gpu_job)
+		return;
+
+	/* Compute per-node CPU requirement consistent with _can_job_run_on_node */
+	{
+		uint32_t tpn = job_ptr->details->ntasks_per_node;
+		uint32_t cpt = ((job_ptr->details->cpus_per_task != NO_VAL16) &&
+				(job_ptr->details->cpus_per_task > 0)) ?
+			       job_ptr->details->cpus_per_task : 1;
+
+		if (!tpn && (job_ptr->details->max_nodes == 1) &&
+		    (job_ptr->details->num_tasks != 0) &&
+		    (job_ptr->details->num_tasks != NO_VAL)) {
+			tpn = job_ptr->details->num_tasks;
+		}
+		if (!tpn)
+			tpn = 1;
+
+		req_cpus_per_node = job_ptr->details->pn_min_cpus;
+		if (!job_ptr->details->overcommit)
+			req_cpus_per_node = MAX(req_cpus_per_node, tpn * cpt);
+		if (req_cpus_per_node < 1)
+			req_cpus_per_node = 1;
+	}
+
+	/* Compute per-node memory requirement consistent with _verify_node_state */
+	if (cr_type & SELECT_MEMORY) {
+		uint64_t gres_mem = 0;
+
+		if (!(job_ptr->bit_flags & JOB_MEM_SET) &&
+		    (gres_mem = gres_select_util_job_mem_max(
+			     job_ptr->gres_list_req))) {
+			req_mem_per_node = gres_mem;
+		} else if (job_ptr->details->pn_min_memory & MEM_PER_CPU) {
+			uint64_t per_cpu = job_ptr->details->pn_min_memory &
+					   (~MEM_PER_CPU);
+			req_mem_per_node = per_cpu * req_cpus_per_node;
+		} else if (job_ptr->details->pn_min_memory > 0) {
+			req_mem_per_node = job_ptr->details->pn_min_memory;
+		} else {
+			need_all_mem = true;
+		}
+	}
+
+	need_exclusive = (job_node_req == NODE_CR_RESERVED) ||
+			 (job_ptr->details->whole_node & WHOLE_NODE_REQUIRED);
+	gpu_plugin_id = gres_get_gpu_plugin_id();
+	cands = xcalloc(node_record_count, sizeof(*cands));
+
+	for (int i = 0; i < node_record_count; i++) {
+		node_record_t *nr;
+		list_t *node_gres_list;
+		uint64_t node_total_gpus = 0, node_total_shards = 0;
+		uint64_t non_preempt_gpus = 0, non_preempt_shards = 0;
+		uint64_t non_preempt_mem = 0;
+		uint32_t non_preempt_cpus = 0;
+		uint32_t non_preempt_jobs = 0;
+		bool non_preempt_exclusive = false;
+		bool node_has_preemptee = false;
+		uint32_t node_cpus;
+		uint64_t node_avail_mem;
+		uint64_t shards_per_gpu = 1;
+		uint64_t gpu_load = 0;
+
+		if (!bit_test(node_bitmap, i))
+			continue;
+
+		/* Respect explicit --nodelist constraints */
+		if (job_ptr->details->req_node_bitmap &&
+		    !bit_test(job_ptr->details->req_node_bitmap, i))
+			continue;
+
+		nr = node_record_table_ptr[i];
+		node_gres_list = select_node_usage[i].gres_list ?
+				 select_node_usage[i].gres_list :
+				 nr->gres_list;
+
+		if (node_gres_list) {
+			list_itr_t *ngit = list_iterator_create(node_gres_list);
+			gres_state_t *ngs;
+			while ((ngs = list_next(ngit))) {
+				gres_node_state_t *gns = ngs->gres_data;
+				if (!gns)
+					continue;
+				if (_is_gpu_gres(ngs, gpu_plugin_id))
+					node_total_gpus += gns->gres_cnt_avail;
+				else if (_is_shard_gres(ngs))
+					node_total_shards += gns->gres_cnt_avail;
+			}
+			list_iterator_destroy(ngit);
+		}
+
+		/* Sum resources held by non-preemptable jobs on this node */
+		if (select_node_usage[i].jobs) {
+			list_itr_t *jit =
+				list_iterator_create(select_node_usage[i].jobs);
+			job_record_t *rj;
+			while ((rj = list_next(jit))) {
+				int j_inx = 0;
+				list_t *rj_gres_list;
+
+				if (!IS_JOB_RUNNING(rj) &&
+				    !IS_JOB_SUSPENDED(rj))
+					continue;
+
+				if (use_preempt_by_weight &&
+				    _is_preemptable(rj, preemptee_candidates) &&
+				    (slurm_job_preempt_mode(rj) !=
+				     PREEMPT_MODE_OFF)) {
+					node_has_preemptee = true;
+					continue;
+				}
+
+				non_preempt_jobs++;
+				if (rj->node_bitmap &&
+				    bit_test(rj->node_bitmap, i)) {
+					j_inx = bit_set_count_range(
+						rj->node_bitmap, 0, i);
+				}
+
+				if (rj->job_resrcs &&
+				    (j_inx >= 0) &&
+				    ((uint32_t) j_inx <
+				     rj->job_resrcs->nhosts)) {
+					if (rj->job_resrcs->whole_node &
+					    WHOLE_NODE_REQUIRED)
+						non_preempt_exclusive = true;
+					non_preempt_cpus +=
+						job_resources_get_node_cpu_cnt(
+							rj->job_resrcs,
+							j_inx, i);
+					if (rj->job_resrcs->memory_allocated)
+						non_preempt_mem +=
+							rj->job_resrcs->
+							memory_allocated[j_inx];
+				}
+
+				rj_gres_list = rj->gres_list_alloc ?
+					       rj->gres_list_alloc :
+					       rj->gres_list_req;
+				if (rj_gres_list) {
+					list_itr_t *rgit = list_iterator_create(
+						rj_gres_list);
+					gres_state_t *rgs;
+					while ((rgs = list_next(rgit))) {
+						gres_job_state_t *gjs =
+							rgs->gres_data;
+						uint64_t cnt = 0;
+						if (!gjs)
+							continue;
+						if (gjs->gres_cnt_node_alloc &&
+						    (j_inx >= 0) &&
+						    ((uint32_t) j_inx <
+						     gjs->node_cnt)) {
+							cnt = gjs->
+							      gres_cnt_node_alloc
+							      [j_inx];
+						} else if (gjs->gres_per_node) {
+							cnt = gjs->gres_per_node;
+						} else if (gjs->total_gres &&
+							   rj->node_cnt) {
+							cnt = ROUNDUP(
+								gjs->total_gres,
+								rj->node_cnt);
+						} else if (gjs->gres_per_job &&
+							   rj->node_cnt) {
+							cnt = ROUNDUP(
+								gjs->gres_per_job,
+								rj->node_cnt);
+						} else {
+							cnt = 1;
+						}
+
+						if (_is_gpu_gres(rgs,
+								 gpu_plugin_id))
+							non_preempt_gpus += cnt;
+						else if (_is_shard_gres(rgs))
+							non_preempt_shards +=
+								cnt;
+					}
+					list_iterator_destroy(rgit);
+				}
+			}
+			list_iterator_destroy(jit);
+		}
+
+		/* Skip nodes blocked by non-preemptable exclusive allocations */
+		if (non_preempt_exclusive)
+			continue;
+		if (!node_has_preemptee && !IS_NODE_COMPLETING(nr) &&
+		    (select_node_usage[i].node_state >= NODE_CR_RESERVED))
+			continue;
+		if (need_exclusive && (non_preempt_jobs > 0))
+			continue;
+
+		/* Verify post-preemption CPU capacity */
+		node_cpus = nr->cpus_efctv ? nr->cpus_efctv : nr->cpus;
+		if ((non_preempt_cpus + req_cpus_per_node) > node_cpus)
+			continue;
+
+		/* Verify post-preemption memory capacity */
+		if (cr_type & SELECT_MEMORY) {
+			node_avail_mem =
+				(nr->real_memory > nr->mem_spec_limit) ?
+				(nr->real_memory - nr->mem_spec_limit) : 0;
+			if (need_all_mem) {
+				if (non_preempt_mem > 0)
+					continue;
+			} else if ((non_preempt_mem + req_mem_per_node) >
+				   node_avail_mem) {
+				continue;
+			}
+		}
+
+		/* Verify post-preemption GPU/shard capacity and compute load */
+		if ((node_total_gpus > 0) && (node_total_shards > 0)) {
+			shards_per_gpu =
+				MAX(node_total_shards / node_total_gpus, 1);
+		}
+
+		if (is_gpu_job) {
+			bool check_total = node_has_preemptee ||
+					   IS_NODE_COMPLETING(nr);
+			if (gres_job_test(job_ptr->gres_list_req,
+					  node_gres_list, check_total,
+					  0, 0, job_ptr->job_id, nr->name) == 0)
+				continue;
+
+			if (req_gpus > 0) {
+				uint64_t gpus_by_shards =
+					(non_preempt_shards > 0) ?
+					ROUNDUP(non_preempt_shards,
+						shards_per_gpu) : 0;
+				uint64_t busy_gpus =
+					non_preempt_gpus + gpus_by_shards;
+				if ((busy_gpus + req_gpus) > node_total_gpus)
+					continue;
+			}
+			if (req_shards > 0) {
+				uint64_t busy_shards =
+					non_preempt_shards +
+					(non_preempt_gpus * shards_per_gpu);
+				if ((busy_shards + req_shards) >
+				    node_total_shards)
+					continue;
+			}
+
+			if (use_spread_gpu) {
+				if (node_total_shards > 0) {
+					uint64_t used_equiv =
+						non_preempt_shards +
+						(non_preempt_gpus *
+						 shards_per_gpu);
+					gpu_load = (used_equiv * 1000) /
+						   node_total_shards;
+				} else if (node_total_gpus > 0) {
+					gpu_load = (non_preempt_gpus * 1000) /
+						   node_total_gpus;
+				}
+			}
+		}
+
+		cands[eligible_cnt].node_inx = i;
+		cands[eligible_cnt].gpu_load = gpu_load;
+		cands[eligible_cnt].weight = nr->weight;
+		eligible_cnt++;
+	}
+
+	if (eligible_cnt == 0) {
+		xfree(cands);
+		return;
+	}
+
+	qsort(cands, eligible_cnt, sizeof(*cands), _cmp_weight_spread_cand);
+
+	target_nodes = MAX(min_nodes, req_nodes);
+	if (target_nodes < 1)
+		target_nodes = 1;
+	if (target_nodes > (uint32_t) eligible_cnt)
+		target_nodes = (uint32_t) eligible_cnt;
+
+	cutoff_load = cands[target_nodes - 1].gpu_load;
+	cutoff_weight = cands[target_nodes - 1].weight;
+
+	keep_bitmap = bit_alloc(node_record_count);
+	for (int k = 0; k < eligible_cnt; k++) {
+		if ((cands[k].gpu_load < cutoff_load) ||
+		    ((cands[k].gpu_load == cutoff_load) &&
+		     (cands[k].weight <= cutoff_weight))) {
+			bit_set(keep_bitmap, cands[k].node_inx);
+		} else {
+			break;
+		}
+	}
+
+	bit_and(node_bitmap, keep_bitmap);
+	FREE_NULL_BITMAP(keep_bitmap);
+	xfree(cands);
+}
+
 /* Allocate resources for a job now, if possible */
 static int _run_now(job_record_t *job_ptr, bitstr_t *node_bitmap,
 		    uint32_t min_nodes, uint32_t max_nodes,
@@ -3114,63 +3529,10 @@ static int _run_now(job_record_t *job_ptr, bitstr_t *node_bitmap,
 
 	hres_pre_select(job_ptr, false);
 
-	/* >>> FORK FEATURE: SchedulerParameters=preempt_by_weight >>> */
-	if (slurm_conf.sched_params &&
-	    xstrcasestr(slurm_conf.sched_params, "preempt_by_weight")) {
-		uint32_t min_eligible_weight = INFINITE;
-
-		for (int i = 0; i < node_record_count; i++) {
-			if (!bit_test(node_bitmap, i))
-				continue;
-
-			if (job_ptr->details->req_node_bitmap && !bit_test(job_ptr->details->req_node_bitmap, i))
-				continue;
-
-			node_record_t *nr = node_record_table_ptr[i];
-			bool has_capacity = false;
-
-			/* 1. If node is COMPLETING */
-			if (IS_NODE_COMPLETING(nr)) {
-				has_capacity = true;
-			}
-
-			/* 2. If node is running preemptable background tasks */
-			if (!has_capacity && preemptee_candidates) {
-				job_record_t *pj;
-				list_itr_t *it = list_iterator_create(preemptee_candidates);
-				while ((pj = list_next(it))) {
-					if (pj->node_bitmap && bit_test(pj->node_bitmap, i)) {
-						has_capacity = true;
-						break;
-					}
-				}
-				list_iterator_destroy(it);
-			}
-
-			/* 3. If node is IDLE or MIXED */
-			if (!has_capacity && (IS_NODE_IDLE(nr) || IS_NODE_MIXED(nr))) {
-				has_capacity = true;
-			}
-
-			/* Remember minimal weight of the best node */
-			if (has_capacity && (nr->weight < min_eligible_weight)) {
-				min_eligible_weight = nr->weight;
-			}
-		}
-
-		/* Exclude from node_bitmap all nodes that are worse than the best available */
-		if (min_eligible_weight != INFINITE) {
-			for (int i = 0; i < node_record_count; i++) {
-				if (!bit_test(node_bitmap, i))
-					continue;
-				node_record_t *nr = node_record_table_ptr[i];
-				if (nr->weight > min_eligible_weight) {
-					bit_clear(node_bitmap, i);
-				}
-			}
-		}
-	}
-	/* <<< END FORK FEATURE <<< */
+	_filter_nodes_by_weight_and_gpu_spread(job_ptr, node_bitmap,
+					       min_nodes, req_nodes,
+					       tmp_cr_type, job_node_req,
+					       preemptee_candidates);
 
 	save_node_map = bit_copy(node_bitmap);
 top:	orig_node_map = bit_copy(save_node_map);
